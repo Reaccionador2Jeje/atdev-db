@@ -1,6 +1,6 @@
 # AtDev DB
 
-An independent, open-source relational SQL engine by AtDev Dev. It is an experimental alpha with a deliberately small SQL dialect and JSON-backed table storage; it is **not yet a production database or PostgreSQL replacement**.
+An independent, open-source relational SQL engine by AtDev Dev. It is an experimental alpha with a deliberately small SQL dialect and binary table storage; it is **not yet a production database or PostgreSQL replacement**.
 
 ## Features
 
@@ -8,16 +8,16 @@ An independent, open-source relational SQL engine by AtDev Dev. It is an experim
 - `CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, and `DELETE`.
 - TEXT, INTEGER, REAL, and BOOLEAN values.
 - Typed comparisons including `!=` and `<>`. `AND` binds before `OR` in SELECT, UPDATE and DELETE. Parenthesized conditions are unsupported.
-- Multi-row INSERT validates every row before saving the table once. Separate statements are still independent.
+- Multi-row INSERT validates every row before saving the table once. Each request is atomic.
 - Multi-column ORDER BY, LIMIT and OFFSET. COUNT(*) supports WHERE only.
-- Persistent table files, one JSON file per table.
+- Persistent table files, one ADB1 file per table.
 - Optional HTTP service for AtDev Cloud.
 - Bearer-token protection for non-loopback HTTP deployments.
 - Docker image and persistent Docker volume.
 
 ## Run the SQL shell
 
-Requires Rust stable (1.75+ recommended):
+Requires Rust stable (1.89+ on Linux):
 
 ```sh
 cargo run
@@ -76,11 +76,27 @@ End the shell with `.exit`.
 
 - `parser`: SQL tokenizer.
 - `engine`: statement execution.
-- `storage`: JSON-backed table persistence.
+- `storage`: binary table persistence.
 - Docker/Podman-compatible OCI container.
 - Data is stored under `ATDEV_DB_PATH`; copy the directory or volume while the service is stopped to back it up.
 
-The JSON storage format is alpha and may change before 1.0. Back up data before upgrades. Concurrent access, transactions, WAL, indexes, joins, crash recovery, and PostgreSQL wire compatibility are not implemented yet.
+## Storage and transactions (experimental)
+
+Back up the entire stopped database before upgrading. Legacy JSON tables are read until first modified. The new .adb file then takes precedence. Original JSON files become stale. Never run an older binary against migrated data.
+
+Each shell line or HTTP request runs under an exclusive database file lock, including reads. Send a transaction in one line. Errors discard staged changes before journal publication.
+
+```sql
+CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT);
+BEGIN; INSERT INTO items VALUES (1,'one'); UPDATE items SET title='first' WHERE id=1; COMMIT;
+BEGIN; DELETE FROM items; ROLLBACK;
+```
+
+One inline primary key per table (INTEGER, TEXT or BOOLEAN). Equality queries use a bulk-loaded in-memory B+ tree rebuilt from the full table. No persistent index or page cache yet.
+
+ADB1 stores a JSON schema, tagged binary cells and a checksum. AWL1 stores full changed table images. Commit syncs and renames .commit.wal before installing table images. The next request replays a pending journal. A damaged journal blocks access. Preserve it for diagnosis. On I/O errors during commit, verify the outcome before retrying.
+
+Use a local Linux filesystem supporting file locks, atomic rename and directory fsync. Provision the data directory before use. Memory and disk use scale with complete tables. Power loss and concurrent process stress remain unverified.
 
 ## License
 
