@@ -7,7 +7,9 @@ An independent, open-source relational SQL engine by AtDev Dev. It is an experim
 - Interactive SQL shell.
 - `CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, and `DELETE`.
 - TEXT, INTEGER, REAL, and BOOLEAN values.
-- Simple comparison filters.
+- Typed comparisons including `!=` and `<>`. `AND` binds before `OR` in SELECT, UPDATE and DELETE. Parenthesized conditions are unsupported.
+- Multi-row INSERT validates every row before saving the table once. Separate statements are still independent.
+- Multi-column ORDER BY, LIMIT and OFFSET. COUNT(*) supports WHERE only.
 - Persistent table files, one JSON file per table.
 - Optional HTTP service for AtDev Cloud.
 - Bearer-token protection for non-loopback HTTP deployments.
@@ -61,7 +63,9 @@ Never commit the real token or expose the raw container port to the public inter
 ```sql
 CREATE TABLE users (id INTEGER, name TEXT, active BOOLEAN);
 INSERT INTO users VALUES (1, 'Cris', true);
-SELECT * FROM users;
+INSERT INTO users VALUES (20, 'Ana', true), (21, 'Max', false);
+SELECT name FROM users WHERE active=true AND id>=1 ORDER BY name ASC, id DESC LIMIT 10 OFFSET 0;
+SELECT COUNT(*) FROM users WHERE active=false;
 UPDATE users SET active = false WHERE id = 1;
 DELETE FROM users WHERE id = 1;
 ```

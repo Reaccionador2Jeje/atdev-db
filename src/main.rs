@@ -100,42 +100,80 @@ impl Database {
     }
 
     fn insert(&self, t: &[String]) -> Result<String> {
-        if t.len() < 7 || !eq(&t[1], "INTO") || !eq(&t[2], "VALUES") && !eq(&t[3], "VALUES") {
-            bail!("syntax: INSERT INTO table VALUES (value, ...)");
+        if t.len() < 7 || !eq(&t[1], "INTO") || !eq(&t[3], "VALUES") {
+            bail!("syntax: INSERT INTO table VALUES (...), (...)");
         }
-        let (name, values_at) = if eq(&t[2], "VALUES") { (&t[1], 3) } else { (&t[2], 4) };
-        if t.get(values_at).map(String::as_str) != Some("(") || t.last().map(String::as_str) != Some(")") {
-            bail!("syntax: INSERT INTO table VALUES (value, ...)");
+        let mut table = self.load(&t[2])?;
+        let before = table.rows.len();
+        let mut p = Cursor(&t[4..]);
+        loop {
+            p.require("(")?;
+            let mut row = Vec::new();
+            for (i, kind) in table.types.iter().enumerate() {
+                if i > 0 { p.require(",")?; }
+                let v = parse_value(p.next()?)?;
+                validate_type(&v, kind).with_context(|| format!("invalid value for column '{}'", table.columns[i]))?;
+                row.push(v);
+            }
+            p.require(")")?;
+            table.rows.push(row);
+            if !p.take(",") { break; }
         }
-        let values = parse_value_list(&t[values_at + 1..t.len() - 1])?;
-        let mut table = self.load(name)?;
-        if values.len() != table.columns.len() {
-            bail!("expected {} values, received {}", table.columns.len(), values.len());
-        }
-        for (index, value) in values.iter().enumerate() {
-            validate_type(value, &table.types[index]).with_context(|| format!("invalid value for column '{}'", table.columns[index]))?;
-        }
-        table.rows.push(values);
+        p.finish()?;
         self.save(&table)?;
-        Ok(format!("INSERT: 1 row added to '{}'", name))
+        let n = table.rows.len() - before;
+        Ok(format!("INSERT: {n} {} added to '{}'", if n == 1 {"row"} else {"rows"}, table.name))
     }
 
     fn select(&self, t: &[String]) -> Result<String> {
-        let from = find_keyword(t, "FROM").ok_or_else(|| anyhow!("syntax: SELECT columns FROM table [WHERE column = value]"))?;
-        if from < 2 || from + 1 >= t.len() { bail!("syntax: SELECT columns FROM table [WHERE column = value]"); }
-        let mut table = self.load(&t[from + 1])?;
-        let selected: Vec<usize> = if t[1] == "*" {
+        let mut p = Cursor(&t[1..]);
+        let count = p.0.get(1).map(String::as_str) == Some("(") && p.take("COUNT");
+        let mut names = Vec::new();
+        if count {
+            p.require("(")?;
+            p.require("*")?;
+            p.require(")")?;
+        } else if !p.take("*") {
+            loop {
+                names.push(p.next()?);
+                if !p.take(",") { break; }
+            }
+        }
+        p.require("FROM")?;
+        let mut table = self.load(p.next()?)?;
+        let selected: Vec<usize> = if names.is_empty() {
             (0..table.columns.len()).collect()
         } else {
-            t[1..from].iter().filter(|x| *x != ",").map(|col| {
-                table.columns.iter().position(|c| c == col).ok_or_else(|| anyhow!("unknown column '{col}'"))
-            }).collect::<Result<Vec<_>>>()?
+            names.into_iter().map(|name| column(&table, name)).collect::<Result<_>>()?
         };
-        if let Some(where_at) = find_keyword(t, "WHERE") {
-            let (column, op, value) = parse_condition(t, where_at + 1)?;
-            let index = table.columns.iter().position(|c| c == column).ok_or_else(|| anyhow!("unknown column '{column}'"))?;
-            table.rows.retain(|row| compare(&row[index], op, &value));
+        let filter = p.filter(&table)?;
+        table.rows.retain(|row| filter.matches(row));
+        if count {
+            p.finish()?;
+            return Ok(format!("COUNT(*)\n--------\n{}\n(1 rows)", table.rows.len()));
         }
+        if p.take("ORDER") {
+            p.require("BY")?;
+            let mut keys = Vec::new();
+            loop {
+                let i = column(&table, p.next()?)?;
+                let desc = p.take("DESC");
+                if !desc { p.take("ASC"); }
+                keys.push((i, desc));
+                if !p.take(",") { break; }
+            }
+            table.rows.sort_by(|a,b| {
+                for &(i, desc) in &keys {
+                    let ord = ordering(&a[i], &b[i]);
+                    if !ord.is_eq() { return if desc { ord.reverse() } else { ord }; }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        let limit = p.size("LIMIT", usize::MAX)?;
+        let offset = p.size("OFFSET", 0)?;
+        p.finish()?;
+        table.rows = table.rows.into_iter().skip(offset).take(limit).collect();
         let headers: Vec<String> = selected.iter().map(|i| table.columns[*i].clone()).collect();
         let mut output = vec![headers.join(" | "), "-".repeat(headers.join(" | ").len())];
         for row in &table.rows {
@@ -147,7 +185,7 @@ impl Database {
 
     fn update(&self, t: &[String]) -> Result<String> {
         if t.len() < 6 || !eq(&t[2], "SET") { bail!("syntax: UPDATE table SET column = value [WHERE column = value]"); }
-        let where_at = find_keyword(t, "WHERE").unwrap_or(t.len());
+        let where_at = find_keyword(&t[3..], "WHERE").map(|i| i+3).unwrap_or(t.len());
         let assignments = parse_assignments(&t[3..where_at])?;
         let mut table = self.load(&t[1])?;
         let mut parsed = Vec::new();
@@ -156,14 +194,12 @@ impl Database {
             validate_type(&value, &table.types[index])?;
             parsed.push((index, value));
         }
-        let condition = if where_at < t.len() {
-            let (column, op, value) = parse_condition(t, where_at + 1)?;
-            let index = table.columns.iter().position(|c| c == column).ok_or_else(|| anyhow!("unknown column '{column}'"))?;
-            Some((index, op.to_string(), value))
-        } else { None };
+        let mut p = Cursor(&t[where_at..]);
+        let filter = p.filter(&table)?;
+        p.finish()?;
         let mut changed = 0;
         for row in &mut table.rows {
-            if condition.as_ref().map(|(i, op, v)| compare(&row[*i], op, v)).unwrap_or(true) {
+            if filter.matches(row) {
                 for (i, value) in &parsed { row[*i] = value.clone(); }
                 changed += 1;
             }
@@ -176,13 +212,10 @@ impl Database {
         if t.len() < 3 || !eq(&t[1], "FROM") { bail!("syntax: DELETE FROM table [WHERE column = value]"); }
         let mut table = self.load(&t[2])?;
         let before = table.rows.len();
-        if let Some(where_at) = find_keyword(t, "WHERE") {
-            let (column, op, value) = parse_condition(t, where_at + 1)?;
-            let index = table.columns.iter().position(|c| c == column).ok_or_else(|| anyhow!("unknown column '{column}'"))?;
-            table.rows.retain(|row| !compare(&row[index], op, &value));
-        } else {
-            table.rows.clear();
-        }
+        let mut p = Cursor(&t[3..]);
+        let filter = p.filter(&table)?;
+        p.finish()?;
+        table.rows.retain(|row| !filter.matches(row));
         let removed = before - table.rows.len();
         self.save(&table)?;
         Ok(format!("DELETE: {removed} row(s) removed"))
@@ -228,11 +261,11 @@ fn tokenize(sql: &str) -> Result<Vec<String>> {
             } else {
                 quote = !quote;
             }
-        } else if !quote && (ch.is_whitespace() || ch == ',' || ch == '(' || ch == ')' || ch == ';' || ch == '=' || ch == '>' || ch == '<') {
+        } else if !quote && (ch.is_whitespace() || ch == ',' || ch == '(' || ch == ')' || ch == ';' || ch == '=' || ch == '>' || ch == '<' || ch == '!') {
             if !current.is_empty() { out.push(std::mem::take(&mut current)); }
-            if ch == '>' || ch == '<' {
+            if ch == '>' || ch == '<' || ch == '!' {
                 let mut operator = ch.to_string();
-                if chars.peek() == Some(&'=') { operator.push(chars.next().unwrap()); }
+                if chars.peek() == Some(&'=') || (ch == '<' && chars.peek() == Some(&'>')) { operator.push(chars.next().unwrap()); }
                 out.push(operator);
             } else if ch == ',' || ch == '(' || ch == ')' || ch == '=' {
                 out.push(ch.to_string());
@@ -257,23 +290,6 @@ fn parse_value(token: &str) -> Result<Value> {
     bail!("invalid SQL value '{token}'")
 }
 
-fn parse_value_list(tokens: &[String]) -> Result<Vec<Value>> {
-    let mut values = Vec::new();
-    let mut expect_value = true;
-    for token in tokens {
-        if token == "," {
-            if expect_value { bail!("unexpected comma in values"); }
-            expect_value = true;
-        } else {
-            if !expect_value { bail!("expected comma between values"); }
-            values.push(parse_value(token)?);
-            expect_value = false;
-        }
-    }
-    if expect_value { bail!("missing value"); }
-    Ok(values)
-}
-
 fn validate_type(value: &Value, kind: &str) -> Result<()> {
     let valid = match kind {
         "TEXT" => value.is_string(),
@@ -290,26 +306,95 @@ fn find_keyword(tokens: &[String], keyword: &str) -> Option<usize> {
     tokens.iter().position(|t| eq(t, keyword))
 }
 
-fn parse_condition<'a>(t: &'a [String], start: usize) -> Result<(&'a str, &'a str, Value)> {
-    if t.len() < start + 3 { bail!("WHERE expects: column = value"); }
-    let column = t[start].as_str();
-    let op = t[start + 1].as_str();
-    if !["=", ">", "<", ">=", "<="].contains(&op) { bail!("supported WHERE operators: =, >, <, >=, <="); }
-    Ok((column, op, parse_value(&t[start + 2])?))
+fn column(table: &Table, name: &str) -> Result<usize> {
+    table.columns.iter().position(|c| c == name).ok_or_else(|| anyhow!("unknown column '{name}'"))
 }
 
-fn compare(left: &Value, op: &str, right: &Value) -> bool {
-    if op == "=" { return left == right; }
-    let ordering = if let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) {
-        a.partial_cmp(&b)
-    } else if let (Some(a), Some(b)) = (left.as_str(), right.as_str()) {
-        Some(a.cmp(b))
-    } else { None };
-    match (op, ordering) {
-        (">", Some(std::cmp::Ordering::Greater)) | ("<", Some(std::cmp::Ordering::Less)) |
-        (">=", Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)) |
-        ("<=", Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) => true,
-        _ => false,
+fn ordering(a: &Value, b: &Value) -> std::cmp::Ordering {
+    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+        return x.cmp(&y);
+    }
+    if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
+        return x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+    }
+    if let (Some(x), Some(y)) = (a.as_bool(), b.as_bool()) {
+        return x.cmp(&y);
+    }
+    a.as_str().cmp(&b.as_str())
+}
+
+// Each inner group is a conjunction. OR separates groups.
+struct Filter<'a>(Vec<Vec<(usize, &'a str, Value)>>);
+
+impl Filter<'_> {
+    fn matches(&self, row: &[Value]) -> bool {
+        self.0.is_empty() || self.0.iter().any(|group| group.iter().all(|(i, op, value)| {
+            let ord = ordering(&row[*i], value);
+            match *op {
+                "=" => ord.is_eq(),
+                "!=" | "<>" => !ord.is_eq(),
+                ">" => ord.is_gt(),
+                "<" => ord.is_lt(),
+                ">=" => !ord.is_lt(),
+                "<=" => !ord.is_gt(),
+                _ => false,
+            }
+        }))
+    }
+}
+
+struct Cursor<'a>(&'a [String]);
+
+impl<'a> Cursor<'a> {
+    fn next(&mut self) -> Result<&'a str> {
+        let (first, rest) = self.0.split_first().context("unexpected end of statement")?;
+        self.0 = rest;
+        Ok(first)
+    }
+
+    fn take(&mut self, word: &str) -> bool {
+        if self.0.first().is_some_and(|s| eq(s, word)) {
+            self.0 = &self.0[1..];
+            true
+        } else { false }
+    }
+
+    fn require(&mut self, word: &str) -> Result<()> {
+        if !self.take(word) { bail!("expected {word}"); }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<()> {
+        if let Some(word) = self.0.first() { bail!("unexpected token '{word}'"); }
+        Ok(())
+    }
+
+    fn size(&mut self, word: &str, default: usize) -> Result<usize> {
+        if !self.take(word) { return Ok(default); }
+        self.next()?.parse().with_context(|| format!("expected nonnegative integer after {word}"))
+    }
+
+    fn filter(&mut self, table: &Table) -> Result<Filter<'a>> {
+        let mut groups = Vec::new();
+        if self.take("WHERE") {
+            loop {
+                let mut group = Vec::new();
+                loop {
+                    let i = column(table, self.next()?)?;
+                    let op = self.next()?;
+                    if !matches!(op, "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=") {
+                        bail!("invalid comparison '{op}'");
+                    }
+                    let value = parse_value(self.next()?)?;
+                    validate_type(&value, &table.types[i])?;
+                    group.push((i, op, value));
+                    if !self.take("AND") { break; }
+                }
+                groups.push(group);
+                if !self.take("OR") { break; }
+            }
+        }
+        Ok(Filter(groups))
     }
 }
 
@@ -325,6 +410,7 @@ fn parse_assignments(tokens: &[String]) -> Result<Vec<(String, Value)>> {
             i += 1;
         }
     }
+    if tokens.last().is_some_and(|s| s == ",") { bail!("trailing comma in SET"); }
     if out.is_empty() { bail!("at least one assignment is required"); }
     Ok(out)
 }
@@ -439,4 +525,50 @@ fn main() -> Result<()> {
     }
     println!("Goodbye.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Result<Database> {
+        let db = Database::at(env::temp_dir().join(format!("atdev-{}-{name}", std::process::id())))?;
+        db.execute("CREATE TABLE t (id INTEGER, label TEXT, ok BOOLEAN);
+                    INSERT INTO t VALUES (1,'b',true),(2,'a',false),(3,'a',true)")?;
+        Ok(db)
+    }
+
+    #[test]
+    fn query() -> Result<()> {
+        let db = fixture("query")?;
+        assert_eq!(db.execute("SELECT id FROM t ORDER BY label, id DESC LIMIT 1 OFFSET 1")?, "id\n--\n2\n(1 rows)");
+        assert_eq!(db.execute("SELECT COUNT(*) FROM t WHERE id=1 OR id<>1 AND ok=true")?, "COUNT(*)\n--------\n2\n(1 rows)");
+        assert!(db.execute("SELECT * FROM t LIMIT -1").is_err());
+        fs::remove_dir_all(db.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_writes() -> Result<()> {
+        let db = fixture("reject")?;
+        let before = fs::read(db.table_path("t")?)?;
+        for sql in ["DELETE FROM t WHRE id=2", "DELETE FROM t WHERE id>0 AND",
+                    "UPDATE t SET ok=false WHERE id=1 garbage", "UPDATE WHERE SET ok=true",
+                    "INSERT INTO t VALUES (4,'x',true),(5,'y',42)"] {
+            assert!(db.execute(sql).is_err(), "{sql}");
+            assert_eq!(fs::read(db.table_path("t")?)?, before);
+        }
+        fs::remove_dir_all(db.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mutations() -> Result<()> {
+        let db = fixture("mutate")?;
+        db.execute("UPDATE t SET label='x' WHERE id!=1 AND ok=true;
+                    DELETE FROM t WHERE id=1 OR ok=false")?;
+        assert_eq!(db.execute("SELECT label FROM t")?, "label\n-----\nx\n(1 rows)");
+        fs::remove_dir_all(db.directory)?;
+        Ok(())
+    }
 }
