@@ -1,3 +1,4 @@
+mod storage;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,10 +13,13 @@ struct Table {
     name: String,
     columns: Vec<String>,
     types: Vec<String>,
+    #[serde(default)]
+    primary: Option<usize>,
     rows: Vec<Vec<Value>>,
 }
 
 struct Database {
+    pending: std::cell::RefCell<std::collections::BTreeMap<String,Table>>,
     directory: PathBuf,
 }
 
@@ -27,32 +31,17 @@ impl Database {
 
     fn at(directory: PathBuf) -> Result<Self> {
         fs::create_dir_all(&directory).context("could not create database directory")?;
-        Ok(Self { directory })
+        Ok(Self { directory, pending: Default::default() })
     }
 
     fn table_path(&self, name: &str) -> Result<PathBuf> {
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             bail!("invalid table name");
         }
-        Ok(self.directory.join(format!("{name}.json")))
+        Ok(self.directory.join(format!("{name}.adb")))
     }
 
-    fn load(&self, name: &str) -> Result<Table> {
-        let path = self.table_path(name)?;
-        let bytes = fs::read(&path).with_context(|| format!("table '{name}' does not exist"))?;
-        serde_json::from_slice(&bytes).context("table file is corrupted or has an unsupported format")
-    }
-
-    fn save(&self, table: &Table) -> Result<()> {
-        let path = self.table_path(&table.name)?;
-        let temp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(table)?;
-        fs::write(&temp, bytes)?;
-        fs::rename(temp, path)?;
-        Ok(())
-    }
-
-    fn execute(&self, sql: &str) -> Result<String> {
+    fn statement(&self, sql: &str) -> Result<String> {
         let mut output = Vec::new();
         for statement in split_statements(sql) {
             let tokens = tokenize(statement)?;
@@ -74,10 +63,11 @@ impl Database {
         if t.len() < 6 || !eq(&t[1], "TABLE") { bail!("syntax: CREATE TABLE name (column TYPE, ...)"); }
         let name = t[2].clone();
         let path = self.table_path(&name)?;
-        if path.exists() { bail!("table '{name}' already exists"); }
+        if path.try_exists()? || path.with_extension("json").try_exists()? || self.pending.borrow().contains_key(&name) { bail!("table '{name}' already exists"); }
         if t[3] != "(" || *t.last().unwrap() != ")" { bail!("syntax: CREATE TABLE name (column TYPE, ...)"); }
         let mut columns = Vec::new();
         let mut types = Vec::new();
+        let mut primary = None;
         let mut i = 4;
         while i < t.len() - 1 {
             let col = t[i].clone();
@@ -89,13 +79,21 @@ impl Database {
             columns.push(col);
             types.push(kind);
             i += 2;
+            if t.get(i).is_some_and(|v| eq(v,"PRIMARY")) {
+                if primary.is_some() || !t.get(i+1).is_some_and(|v| eq(v,"KEY")) {
+                    bail!("expected a single PRIMARY KEY");
+                }
+                if types.last().unwrap() == "REAL" { bail!("REAL primary keys unsupported"); }
+                primary = Some(columns.len()-1);
+                i += 2;
+            }
             if i < t.len() - 1 {
                 if t[i] != "," { bail!("expected ',' between columns"); }
                 i += 1;
             }
         }
         if columns.is_empty() { bail!("a table must have at least one column"); }
-        self.save(&Table { name, columns, types, rows: Vec::new() })?;
+        self.save(&Table { name, columns, types, primary, rows: Vec::new() })?;
         Ok("CREATE TABLE: table created".into())
     }
 
@@ -147,6 +145,15 @@ impl Database {
             names.into_iter().map(|name| column(&table, name)).collect::<Result<_>>()?
         };
         let filter = p.filter(&table)?;
+        if let [group] = filter.0.as_slice() {
+            if let [(i, "=", value)] = group.as_slice() {
+                if table.primary == Some(*i) {
+                    let index = storage::Index::build(&table,*i)?;
+                    let hit = index.lookup(&table,*i,value);
+                    table.rows = hit.into_iter().map(|id| table.rows[id].clone()).collect();
+                }
+            }
+        }
         table.rows.retain(|row| filter.matches(row));
         if count {
             p.finish()?;
@@ -568,6 +575,26 @@ mod tests {
         db.execute("UPDATE t SET label='x' WHERE id!=1 AND ok=true;
                     DELETE FROM t WHERE id=1 OR ok=false")?;
         assert_eq!(db.execute("SELECT label FROM t")?, "label\n-----\nx\n(1 rows)");
+        fs::remove_dir_all(db.directory)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod durability {
+    use super::*;
+    #[test]
+    fn transactions() -> Result<()> {
+        let db = Database::at(env::temp_dir().join(format!("txn-{}",std::process::id())))?;
+        db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO a VALUES (1,'ñ'),(2,'z')")?;
+        assert!(db.execute("BEGIN; DELETE FROM a WHERE id=1; INSERT INTO a VALUES (2,'bad'); COMMIT").is_err());
+        assert!(db.execute("UPDATE a SET id=1").is_err());
+        db.execute("BEGIN; DELETE FROM a; ROLLBACK")?;
+        assert!(db.execute("SELECT v FROM a WHERE id=1")?.contains("ñ"));
+        assert_eq!(db.load("a")?.rows.len(),2);
+        let ids = (0..1100).rev().map(|i|format!("({i})")).collect::<Vec<_>>().join(",");
+        db.execute(&format!("BEGIN; CREATE TABLE b (id INTEGER PRIMARY KEY); INSERT INTO b VALUES {ids}; COMMIT"))?;
+        assert_eq!(db.execute("SELECT id FROM b WHERE id=1024")?,"id\n--\n1024\n(1 rows)");
         fs::remove_dir_all(db.directory)?;
         Ok(())
     }
