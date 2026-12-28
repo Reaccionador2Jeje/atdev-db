@@ -233,3 +233,22 @@ impl Database {
         Ok(output.join("\n\n"))
     }
 }
+
+#[test]
+fn interrupted_checkpoint() -> Result<()> {
+    let db = Database::at(env::temp_dir().join(format!("redo-{}",std::process::id())))?;
+    fs::write(db.directory.join("a.json"), r#"{"name":"a","columns":["id"],"types":["INTEGER"],"rows":[[1]]}"#)?;
+    db.statement("INSERT INTO a VALUES (2)")?;
+    db.statement("CREATE TABLE b (v BOOLEAN)")?;
+    let wal = db.journal()?;
+    db.install(db.directory.join(".commit.wal"),&wal)?;
+    db.install(db.table_path("a")?,&encode(&db.load("a")?)?)?;
+    let reopened = Database::at(db.directory.clone())?;
+    reopened.execute("SELECT * FROM b")?;
+    assert_eq!(reopened.load("a")?.rows.len(),2);
+    assert!(!db.directory.join(".commit.wal").exists());
+    fs::write(db.directory.join(".commit.wal"),&wal[..wal.len()-1])?;
+    assert!(reopened.execute("SELECT * FROM a").is_err());
+    fs::remove_dir_all(db.directory)?;
+    Ok(())
+}
